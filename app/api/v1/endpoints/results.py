@@ -4,13 +4,12 @@ import csv
 import io
 import uuid
 from typing import List, Dict, Set, Optional
-from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form
+from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form, Response
 from fastapi.responses import StreamingResponse
 from sqlalchemy import update, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 import openpyxl
-from jinja2 import Template
 
 from app.core.database import get_db
 from app.core.security import require_roles, get_current_user
@@ -40,6 +39,7 @@ from app.schemas.result import (
     RemarkUpdatePayload,
     RemarkResponse,
 )
+from app.services.pdf_service import PDFGeneratorService
 
 router = APIRouter()
 
@@ -218,7 +218,6 @@ async def list_result_audits(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    """Allows Vice Principals, Exam Officers, and Admins to inspect historical result status transitions."""
     ALLOWED_ROLES = [
         UserRole.SCHOOL_ADMIN,
         UserRole.SUPER_ADMIN,
@@ -336,7 +335,7 @@ async def get_student_historical_trends(
     ]
     return {"student_id": student_id, "historical_terms_count": len(trends), "performance_history": trends}
 
-# --- 6. PDF Report Card Download ---
+# --- 6. Production Report Card PDF Engine ---
 @router.get("/download-pdf", dependencies=[Depends(require_tier(2))])
 async def download_student_report_card_pdf(
     student_id: uuid.UUID,
@@ -374,81 +373,25 @@ async def download_student_report_card_pdf(
             "grade": r.Result.grade
         } for r in rows
     ]
-    term_avg = round((sum(s["total"] for s in scores) / len(scores)), 2) if scores else 0.0
 
-    html_template = """
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <style>
-            body { font-family: Arial, sans-serif; padding: 20px; color: #1e293b; }
-            .header { text-align: center; border-bottom: 2px solid #1e3a8a; padding-bottom: 10px; }
-            .school-name { font-size: 24px; font-weight: bold; color: {{ primary_color }}; }
-            .details { margin: 20px 0; display: flex; justify-content: space-between; }
-            table { width: 100%; border-collapse: collapse; margin-top: 15px; }
-            th, td { border: 1px solid #cbd5e1; padding: 8px; text-align: left; }
-            th { background-color: #f1f5f9; }
-            .summary { margin-top: 20px; font-weight: bold; }
-        </style>
-    </head>
-    <body>
-        <div class="header">
-            <div class="school-name">{{ school_name }}</div>
-            <div>OFFICIAL TERMINAL REPORT CARD</div>
-            <div>{{ term }} - {{ session }}</div>
-        </div>
-        <div class="details">
-            <div><strong>Student:</strong> {{ student_name }} ({{ admission_number }})</div>
-            <div><strong>Average:</strong> {{ term_average }}%</div>
-        </div>
-        <table>
-            <thead>
-                <tr>
-                    <th>Subject</th><th>CA Score</th><th>Exam Score</th><th>Total</th><th>Grade</th>
-                </tr>
-            </thead>
-            <tbody>
-                {% for item in scores %}
-                <tr>
-                    <td>{{ item.subject }}</td>
-                    <td>{{ item.ca }}</td>
-                    <td>{{ item.exam }}</td>
-                    <td>{{ item.total }}</td>
-                    <td>{{ item.grade }}</td>
-                </tr>
-                {% endfor %}
-            </tbody>
-        </table>
-        <div class="summary">Term Average Score: {{ term_average }}%</div>
-    </body>
-    </html>
-    """
+    class_name = student.class_arm.name if student.class_arm else "General Class"
 
-    template = Template(html_template)
-    rendered_html = template.render(
+    pdf_bytes = PDFGeneratorService.generate_result_sheet_pdf(
         school_name=school.name,
-        primary_color=school.branding.get("primary_color", "#1E3A8A"),
         student_name=student.full_name,
         admission_number=student.admission_number,
+        class_name=class_name,
         session=session,
         term=term,
-        scores=scores,
-        term_average=term_avg
+        results=scores,
+        branding=school.branding or {},
+        student_photo_url=student.photo_url
     )
 
-    try:
-        from weasyprint import HTML
-        pdf_bytes = HTML(string=rendered_html).write_pdf()
-        media_type = "application/pdf"
-        filename = f"Report_Card_{student.admission_number}_{session}_{term}.pdf".replace(" ", "_")
-    except ImportError:
-        pdf_bytes = rendered_html.encode("utf-8")
-        media_type = "text/html"
-        filename = f"Report_Card_{student.admission_number}_{session}_{term}.html".replace(" ", "_")
-
-    return StreamingResponse(
-        io.BytesIO(pdf_bytes),
-        media_type=media_type,
+    filename = f"Report_Card_{student.admission_number.replace('/', '_')}_{session}_{term}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
         headers={"Content-Disposition": f"attachment; filename={filename}"}
     )
 

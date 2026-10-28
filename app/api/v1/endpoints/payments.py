@@ -7,7 +7,7 @@ import secrets
 import string
 import uuid
 from typing import List, Set, Optional
-from fastapi import APIRouter, Depends, HTTPException, Request, Header, BackgroundTasks, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Header, BackgroundTasks, status, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
@@ -26,6 +26,7 @@ from app.schemas.payment import (
     PaymentReceiptResponse,
     TransactionStatusResponse,
 )
+from app.services.pdf_service import PDFGeneratorService
 
 router = APIRouter()
 
@@ -234,7 +235,7 @@ async def paystack_webhook(
 
     return {"status": "success", "message": "Webhook received"}
 
-# --- 4. Fetch Digital Receipts ---
+# --- 4. Fetch Digital Receipt (JSON) ---
 @router.get("/receipts/{reference}", response_model=PaymentReceiptResponse)
 async def get_payment_receipt(
     reference: str,
@@ -253,3 +254,55 @@ async def get_payment_receipt(
         raise HTTPException(status_code=404, detail="Payment receipt not found.")
 
     return receipt
+
+# --- 5. Download Official PDF Payment Receipt ---
+@router.get("/receipts/{reference}/pdf")
+async def download_payment_receipt_pdf(
+    reference: str,
+    db: AsyncSession = Depends(get_db)
+):
+    query = (
+        select(PaymentTransaction, School)
+        .join(School, PaymentTransaction.school_id == School.id)
+        .where(PaymentTransaction.reference == reference)
+    )
+    res = await db.execute(query)
+    row = res.first()
+
+    if not row:
+        raise HTTPException(status_code=404, detail="Payment transaction reference not found.")
+
+    tx, school = row
+
+    if tx.status != PaymentStatus.SUCCESS:
+        raise HTTPException(status_code=400, detail="Receipts can only be generated for successful transactions.")
+
+    receipt_query = select(PaymentReceipt).where(PaymentReceipt.transaction_id == tx.id)
+    receipt_res = await db.execute(receipt_query)
+    receipt = receipt_res.scalars().first()
+
+    receipt_num = receipt.receipt_number if receipt else f"RCT-{tx.reference[-6:]}"
+    payer_name = receipt.payer_name if receipt else tx.payer_email.split("@")[0]
+
+    pdf_bytes = PDFGeneratorService.generate_payment_receipt_pdf(
+        school_name=school.name,
+        receipt_number=receipt_num,
+        reference=tx.reference,
+        payer_name=payer_name,
+        payer_email=tx.payer_email,
+        amount_total=tx.amount_total,
+        amount_school=tx.amount_school,
+        platform_fee=tx.platform_fee,
+        payment_type=tx.payment_type.value,
+        channel=tx.channel or "Online",
+        created_at=tx.created_at,
+        branding=school.branding or {}
+    )
+
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f"attachment; filename=Receipt-{receipt_num}.pdf"
+        }
+    )

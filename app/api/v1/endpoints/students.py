@@ -1,11 +1,12 @@
 # app/api/v1/endpoints/students.py
 
+import os
 import re
 import secrets
 import string
 import uuid
 from typing import List
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
@@ -27,6 +28,8 @@ ADMIN_OR_TEACHER_ROLES = [
     UserRole.FORM_TEACHER,
     UserRole.SUPER_ADMIN
 ]
+
+UPLOAD_DIR = "static/uploads/students"
 
 async def _generate_unique_admission_number(last_name: str, school_id: uuid.UUID, db: AsyncSession) -> str:
     clean_surname = re.sub(r'[^A-Za-z]', '', last_name).upper() or "STUDENT"
@@ -156,6 +159,44 @@ async def update_student_profile(
         student.parent_email = payload.parent_email
     if payload.status is not None:
         student.status = payload.status
+
+    await db.commit()
+    await db.refresh(student)
+    return student
+
+@router.post("/{student_id}/photo", response_model=StudentResponse)
+async def upload_student_photo(
+    student_id: uuid.UUID,
+    file: UploadFile = File(...),
+    tenant_id: uuid.UUID = Depends(require_tenant_id),
+    current_user: User = Depends(require_roles(ADMIN_OR_TEACHER_ROLES)),
+    db: AsyncSession = Depends(get_db)
+):
+    query = select(Student).where(Student.id == student_id, Student.school_id == tenant_id)
+    result = await db.execute(query)
+    student = result.scalars().first()
+
+    if not student:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Student record not found.")
+
+    allowed_mimes = ["image/jpeg", "image/png", "image/webp"]
+    if file.content_type not in allowed_mimes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only JPEG, PNG, and WebP image formats are accepted."
+        )
+
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    file_ext = file.filename.split(".")[-1] if "." in file.filename else "jpg"
+    filename = f"{tenant_id}_{student_id}_{secrets.token_hex(4)}.{file_ext}"
+    file_path = os.path.join(UPLOAD_DIR, filename)
+
+    contents = await file.read()
+    with open(file_path, "wb") as f:
+        f.write(contents)
+
+    public_url = f"/{UPLOAD_DIR}/{filename}"
+    student.photo_url = public_url
 
     await db.commit()
     await db.refresh(student)
