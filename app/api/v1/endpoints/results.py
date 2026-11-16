@@ -17,6 +17,7 @@ from app.core.tenant import require_tenant_id, require_tier, get_current_school
 from app.models.academic import Subject, ClassArm
 from app.models.audit import ResultStatusAudit
 from app.models.grading import GradingScale
+from app.models.invoice import Invoice
 from app.models.pin import ResultPin
 from app.models.psychomotor import AffectivePsychomotorDomain
 from app.models.remark import TerminalRemark
@@ -56,6 +57,43 @@ VALID_PREDECESSORS: Dict[ResultStatus, Set[ResultStatus]] = {
     }
 }
 
+
+async def _verify_fee_clearance_for_results(
+    student_id: uuid.UUID,
+    session: str,
+    term: str,
+    tenant_id: uuid.UUID,
+    db: AsyncSession
+):
+    """Enforces fee clearance rules before unlocking student terminal results."""
+    school_query = select(School).where(School.id == tenant_id)
+    school_res = await db.execute(school_query)
+    school = school_res.scalars().first()
+
+    school_settings = school.settings or {} if school else {}
+    required_percentage = float(school_settings.get("result_release_fee_threshold", 100.0))
+
+    inv_query = select(Invoice).where(
+        Invoice.school_id == tenant_id,
+        Invoice.student_id == student_id,
+        Invoice.session == session,
+        Invoice.term == term
+    )
+    inv_res = await db.execute(inv_query)
+    invoice = inv_res.scalars().first()
+
+    if invoice and invoice.percentage_paid < required_percentage:
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail=(
+                f"Result Access Locked: Outstanding fee balance detected. "
+                f"School policy requires {required_percentage:.0f}% fee clearance to access report cards. "
+                f"Paid: ₦{invoice.amount_paid:,.2f} of ₦{invoice.total_amount:,.2f} ({invoice.percentage_paid:.1f}%). "
+                f"Outstanding Balance Due: ₦{invoice.balance_due:,.2f}."
+            )
+        )
+
+
 async def _verify_teacher_assignment(
     user: User,
     subject_id: uuid.UUID,
@@ -78,6 +116,7 @@ async def _verify_teacher_assignment(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You are not authorized to upload scores for this subject and class arm."
         )
+
 
 # Helper: Dynamic Grade Resolution Engine
 async def _resolve_grade(total_score: float, tenant_id: uuid.UUID, db: AsyncSession) -> str:
@@ -102,6 +141,7 @@ async def _resolve_grade(total_score: float, tenant_id: uuid.UUID, db: AsyncSess
     elif total_score >= 45:
         return "D"
     return "F"
+
 
 # --- 1. Batch Score Ingestion ---
 @router.post("/batch-upload", status_code=status.HTTP_201_CREATED)
@@ -141,6 +181,7 @@ async def upload_results(
     db.add_all(db_objects)
     await db.commit()
     return {"inserted": len(db_objects), "status": ResultStatus.DRAFT}
+
 
 # --- 2. CSV File Ingestion Endpoint ---
 @router.post("/upload-file", status_code=status.HTTP_201_CREATED)
@@ -204,6 +245,7 @@ async def upload_results_csv(
     await db.commit()
     return {"parsed_and_inserted": len(db_objects), "filename": file.filename}
 
+
 # --- 3. Audit Log Review Endpoint ---
 @router.get("/audits", response_model=List[ResultStatusAuditResponse])
 async def list_result_audits(
@@ -247,6 +289,7 @@ async def list_result_audits(
     query = query.order_by(ResultStatusAudit.created_at.desc()).offset(skip).limit(limit)
     res = await db.execute(query)
     return res.scalars().all()
+
 
 # --- 4. Behavioral Ratings ---
 @router.patch("/behavioral-ratings", response_model=AffectivePsychomotorResponse, dependencies=[Depends(require_tier(2))])
@@ -298,6 +341,7 @@ async def update_behavioral_ratings(
     resp.message = "Affective & Psychomotor ratings updated successfully."
     return resp
 
+
 # --- 5. Historical Trends ---
 @router.get("/historical-trends/student/{student_id}", dependencies=[Depends(require_tier(2))])
 async def get_student_historical_trends(
@@ -335,7 +379,8 @@ async def get_student_historical_trends(
     ]
     return {"student_id": student_id, "historical_terms_count": len(trends), "performance_history": trends}
 
-# --- 6. Production Report Card PDF Engine ---
+
+# --- 6. Production Report Card PDF Engine (Fee Clearance Protected) ---
 @router.get("/download-pdf", dependencies=[Depends(require_tier(2))])
 async def download_student_report_card_pdf(
     student_id: uuid.UUID,
@@ -345,6 +390,9 @@ async def download_student_report_card_pdf(
     school: School = Depends(get_current_school),
     db: AsyncSession = Depends(get_db)
 ):
+    # Enforce Fee Clearance Gate
+    await _verify_fee_clearance_for_results(student_id, session, term, tenant_id, db)
+
     student_q = select(Student).where(Student.id == student_id, Student.school_id == tenant_id)
     student_res = await db.execute(student_q)
     student = student_res.scalars().first()
@@ -395,6 +443,7 @@ async def download_student_report_card_pdf(
         headers={"Content-Disposition": f"attachment; filename={filename}"}
     )
 
+
 # --- 7. Remarks ---
 @router.patch("/remarks", response_model=RemarkResponse, dependencies=[Depends(require_tier(2))])
 async def update_terminal_remarks(
@@ -439,6 +488,7 @@ async def update_terminal_remarks(
         principal_remark=remark.principal_remark,
         message="Terminal remark updated successfully."
     )
+
 
 # --- 8. Result Approval Workflow ---
 @router.patch("/status", response_model=StatusUpdateResponse)
@@ -519,6 +569,7 @@ async def update_result_status(
         "message": f"Successfully transitioned {len(existing_results)} result entries to {target.value}. Transition logged to audit ledger."
     }
 
+
 # --- 9. Broadsheet ---
 @router.get("/broadsheet/class-arm/{class_arm_id}", response_model=BroadsheetResponse, dependencies=[Depends(require_tier(2))])
 async def get_class_broadsheet(
@@ -597,6 +648,7 @@ async def get_class_broadsheet(
         rows=[BroadsheetRow(**r) for r in broadsheet_rows]
     )
 
+
 # --- 10. Excel Export ---
 @router.get("/broadsheet/export", dependencies=[Depends(require_tier(2))])
 async def export_class_broadsheet_excel(
@@ -640,6 +692,7 @@ async def export_class_broadsheet_excel(
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f"attachment; filename={filename}"}
     )
+
 
 # --- 11. Admin / Teacher Result Viewer ---
 @router.get("/admin/student/{student_id}", response_model=StudentResultSheet)
@@ -709,7 +762,8 @@ async def get_admin_student_results(
         results=scores
     )
 
-# --- 12. Public PIN-Protected Result Engine ---
+
+# --- 12. Public PIN-Protected Result Engine (Fee Clearance Protected) ---
 @router.post("/verify-and-view", response_model=StudentResultSheet)
 async def verify_pin_and_get_results(
     payload: CheckResultRequest,
@@ -724,6 +778,9 @@ async def verify_pin_and_get_results(
     student = student_res.scalars().first()
     if not student:
         raise HTTPException(status_code=404, detail="Student admission record not found.")
+
+    # Enforce Fee Clearance Gate BEFORE checking/deducting PIN uses
+    await _verify_fee_clearance_for_results(student.id, payload.session, payload.term, tenant_id, db)
 
     pin_q = select(ResultPin).where(
         ResultPin.pin_code == payload.pin_code,

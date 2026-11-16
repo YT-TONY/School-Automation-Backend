@@ -60,6 +60,13 @@ from app.schemas.payment import (
     PaymentReceiptResponse,
     TransactionStatusResponse,
 )
+from app.schemas.parent import (
+    WardSummaryResponse,
+    AddWardClaimRequest,
+    BatchInvoiceItem,
+    BatchPaymentInitializeRequest,
+    ParentReceiptLedgerItem,
+)
 
 __all__ = [
     "SchoolConfigResponse",
@@ -110,4 +117,9 @@ __all__ = [
     "PaymentInitializeResponse",
     "PaymentReceiptResponse",
     "TransactionStatusResponse",
+    "WardSummaryResponse",
+    "AddWardClaimRequest",
+    "BatchInvoiceItem",
+    "BatchPaymentInitializeRequest",
+    "ParentReceiptLedgerItem",
 ]
