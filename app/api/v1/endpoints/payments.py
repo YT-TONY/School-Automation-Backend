@@ -2,12 +2,14 @@
 
 import hashlib
 import hmac
-import httpx
+import json
 import secrets
 import string
 import uuid
-from typing import List, Set, Optional
-from fastapi import APIRouter, Depends, HTTPException, Request, Header, BackgroundTasks, status, Response
+from typing import Optional
+
+import httpx
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
@@ -16,7 +18,7 @@ from app.core.database import get_db
 from app.core.security import get_optional_current_user, require_roles
 from app.core.tenant import require_tenant_id
 from app.models.invoice import Invoice, InvoiceStatus
-from app.models.payment import PaymentTransaction, PaymentReceipt, PaymentStatus, PaymentType
+from app.models.payment import PaymentReceipt, PaymentStatus, PaymentTransaction, PaymentType
 from app.models.pin import ResultPin
 from app.models.school import School
 from app.models.user import User, UserRole
@@ -29,19 +31,18 @@ from app.schemas.payment import (
 from app.services.pdf_service import PDFGeneratorService
 
 router = APIRouter()
-PROCESSED_REFERENCES: Set[str] = set()
 
 
 def _verify_paystack_signature(raw_body: bytes, signature_header: str):
     computed_signature = hmac.new(
         settings.PAYSTACK_SECRET_KEY.encode("utf-8"),
         raw_body,
-        hashlib.sha512
+        hashlib.sha512,
     ).hexdigest()
     if not hmac.compare_digest(computed_signature, signature_header):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid Paystack security signature."
+            detail="Invalid Paystack security signature.",
         )
 
 
@@ -53,7 +54,7 @@ def _validate_payment_threshold(school_settings: dict, attempted_amount: float, 
     if not allow_partial and attempted_amount < total_bill:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="This school does not allow partial fee payments. Full payment (100%) is required."
+            detail="This school does not allow partial fee payments. Full payment (100%) is required.",
         )
 
     minimum_allowed_naira = (min_percentage / 100.0) * total_bill
@@ -63,8 +64,36 @@ def _validate_payment_threshold(school_settings: dict, attempted_amount: float, 
             detail=(
                 f"Attempted payment of ₦{attempted_amount:,.2f} is below the school's "
                 f"minimum threshold of {min_percentage}% (₦{minimum_allowed_naira:,.2f})."
-            )
+            ),
         )
+
+
+async def _post_to_paystack(request: Request, paystack_payload: dict) -> dict:
+    """Reuses the global pooled HTTP client from lifespan, with a safe fallback for isolated tests."""
+    headers = {
+        "Authorization": f"Bearer {settings.PAYSTACK_SECRET_KEY}",
+        "Content-Type": "application/json",
+    }
+    shared_client: Optional[httpx.AsyncClient] = getattr(request.app.state, "http_client", None)
+
+    try:
+        if shared_client is not None:
+            res = await shared_client.post(
+                "https://api.paystack.co/transaction/initialize",
+                json=paystack_payload,
+                headers=headers,
+            )
+            return res.json()
+
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            res = await client.post(
+                "https://api.paystack.co/transaction/initialize",
+                json=paystack_payload,
+                headers=headers,
+            )
+            return res.json()
+    except Exception:
+        raise HTTPException(status_code=500, detail="Failed to reach payment gateway. Please try again.")
 
 
 # --- 1. Single Payment Initialization Endpoint ---
@@ -73,7 +102,7 @@ async def initialize_payment(
     payload: PaymentInitializeRequest,
     request: Request,
     current_user: Optional[User] = Depends(get_optional_current_user),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
 ):
     school = None
 
@@ -101,7 +130,6 @@ async def initialize_payment(
 
     school_settings = school.settings or {}
 
-    # Check invoice and validate payment threshold
     if payload.payment_type in [PaymentType.SCHOOL_FEES, PaymentType.HOSTEL_FEE] and payload.invoice_id:
         inv_query = select(Invoice).where(Invoice.id == payload.invoice_id)
         inv_res = await db.execute(inv_query)
@@ -128,18 +156,11 @@ async def initialize_payment(
             "student_id": str(payload.student_id) if payload.student_id else None,
             "invoice_id": str(payload.invoice_id) if payload.invoice_id else None,
             "payment_type": payload.payment_type.value,
-            "quantity": payload.quantity
-        }
+            "quantity": payload.quantity,
+        },
     }
 
-    headers = {"Authorization": f"Bearer {settings.PAYSTACK_SECRET_KEY}", "Content-Type": "application/json"}
-
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        try:
-            res = await client.post("https://api.paystack.co/transaction/initialize", json=paystack_payload, headers=headers)
-            res_data = res.json()
-        except Exception:
-            raise HTTPException(status_code=500, detail="Failed to reach payment gateway. Please try again.")
+    res_data = await _post_to_paystack(request, paystack_payload)
 
     if not res_data.get("status"):
         raise HTTPException(status_code=400, detail=res_data.get("message", "Payment initialization failed."))
@@ -157,7 +178,7 @@ async def initialize_payment(
         payment_type=payload.payment_type,
         status=PaymentStatus.PENDING,
         payer_email=payload.payer_email,
-        metadata_json=paystack_payload["metadata"]
+        metadata_json=paystack_payload["metadata"],
     )
     db.add(transaction)
     await db.commit()
@@ -167,7 +188,7 @@ async def initialize_payment(
         access_code=res_data["data"]["access_code"],
         reference=reference,
         total_charged=total_amount_naira,
-        platform_markup=platform_markup_naira
+        platform_markup=platform_markup_naira,
     )
 
 
@@ -175,9 +196,10 @@ async def initialize_payment(
 @router.post("/initialize-batch", response_model=PaymentInitializeResponse)
 async def initialize_batch_parent_payment(
     payload: BatchPaymentInitializeRequest,
+    request: Request,
     tenant_id: uuid.UUID = Depends(require_tenant_id),
     current_user: User = Depends(require_roles([UserRole.PARENT])),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
 ):
     query = select(School).where(School.id == tenant_id)
     res = await db.execute(query)
@@ -188,7 +210,6 @@ async def initialize_batch_parent_payment(
 
     school_settings = school.settings or {}
 
-    # Validate each invoice item against threshold rules
     for item in payload.invoices:
         inv_query = select(Invoice).where(Invoice.id == item.invoice_id)
         inv_res = await db.execute(inv_query)
@@ -197,7 +218,7 @@ async def initialize_batch_parent_payment(
         _validate_payment_threshold(school_settings, item.amount, total_due)
 
     base_school_total = sum(item.amount for item in payload.invoices)
-    platform_markup_naira = 1000.0  # Flat Tier 2 Platform Markup for single batch checkout
+    platform_markup_naira = 1000.0
     total_charged_naira = base_school_total + platform_markup_naira
 
     batch_ref = f"PAY-BATCH-{uuid.uuid4().hex[:10].upper()}"
@@ -207,7 +228,7 @@ async def initialize_batch_parent_payment(
             "student_id": str(item.student_id),
             "invoice_id": str(item.invoice_id),
             "title": item.title,
-            "amount": item.amount
+            "amount": item.amount,
         }
         for item in payload.invoices
     ]
@@ -223,18 +244,11 @@ async def initialize_batch_parent_payment(
             "school_id": str(school.id),
             "payer_user_id": str(current_user.id),
             "payment_type": PaymentType.BATCH_SCHOOL_FEES.value,
-            "invoices": itemized_metadata
-        }
+            "invoices": itemized_metadata,
+        },
     }
 
-    headers = {"Authorization": f"Bearer {settings.PAYSTACK_SECRET_KEY}", "Content-Type": "application/json"}
-
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        try:
-            res = await client.post("https://api.paystack.co/transaction/initialize", json=paystack_payload, headers=headers)
-            res_data = res.json()
-        except Exception:
-            raise HTTPException(status_code=500, detail="Failed to reach payment gateway. Please try again.")
+    res_data = await _post_to_paystack(request, paystack_payload)
 
     if not res_data.get("status"):
         raise HTTPException(status_code=400, detail=res_data.get("message", "Batch payment initialization failed."))
@@ -251,7 +265,7 @@ async def initialize_batch_parent_payment(
         payment_type=PaymentType.BATCH_SCHOOL_FEES,
         status=PaymentStatus.PENDING,
         payer_email=payload.payer_email,
-        metadata_json=paystack_payload["metadata"]
+        metadata_json=paystack_payload["metadata"],
     )
     db.add(transaction)
     await db.commit()
@@ -261,70 +275,83 @@ async def initialize_batch_parent_payment(
         access_code=res_data["data"]["access_code"],
         reference=batch_ref,
         total_charged=total_charged_naira,
-        platform_markup=platform_markup_naira
+        platform_markup=platform_markup_naira,
     )
 
 
-# --- 3. Asynchronous Webhook Settlement & Receipt Generation Engine ---
-async def _process_payment_fulfillment(data: dict, db_factory):
+# --- 3. Row-Locked Atomic Webhook Settlement & Receipt Generation Engine ---
+async def _process_payment_fulfillment(data: dict, db: AsyncSession):
     reference = data.get("reference")
-    if not reference or reference in PROCESSED_REFERENCES:
+    if not reference:
         return
 
-    PROCESSED_REFERENCES.add(reference)
+    # Exclusive PostgreSQL row lock blocks concurrent webhook retries until this transaction commits
+    query = (
+        select(PaymentTransaction)
+        .where(PaymentTransaction.reference == reference)
+        .with_for_update()
+    )
+    res = await db.execute(query)
+    tx = res.scalars().first()
 
-    async for db in db_factory():
-        query = select(PaymentTransaction).where(PaymentTransaction.reference == reference)
-        res = await db.execute(query)
-        tx = res.scalars().first()
+    # Idempotency guard: if already settled by an earlier worker, exit immediately
+    if not tx or tx.status == PaymentStatus.SUCCESS:
+        return
 
-        if not tx or tx.status == PaymentStatus.SUCCESS:
-            return
+    raw_metadata = data.get("metadata")
+    if isinstance(raw_metadata, str):
+        try:
+            raw_metadata = json.loads(raw_metadata)
+        except json.JSONDecodeError:
+            raw_metadata = {}
+    metadata = raw_metadata or tx.metadata_json or {}
 
-        metadata = data.get("metadata", {})
-        tx.status = PaymentStatus.SUCCESS
-        tx.channel = data.get("channel")
+    tx.status = PaymentStatus.SUCCESS
+    tx.channel = data.get("channel")
 
-        # Auto-Fulfill Scratch PIN Purchases
-        if tx.payment_type == PaymentType.ONLINE_PIN:
-            qty = metadata.get("quantity", 1)
-            batch_no = f"ONL-{uuid.uuid4().hex[:6].upper()}"
-            for _ in range(qty):
-                code = ''.join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(12))
-                serial = f"SN-{''.join(secrets.choice(string.digits) for _ in range(10))}"
+    # Auto-Fulfill Scratch PIN Purchases
+    if tx.payment_type == PaymentType.ONLINE_PIN:
+        qty = int(metadata.get("quantity", 1))
+        batch_no = f"ONL-{uuid.uuid4().hex[:6].upper()}"
+        for _ in range(qty):
+            code = "".join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(12))
+            serial = f"SN-{''.join(secrets.choice(string.digits) for _ in range(10))}"
 
-                pin = ResultPin(
+            db.add(
+                ResultPin(
                     school_id=tx.school_id,
                     pin_code=code,
                     serial_number=serial,
                     batch_number=batch_no,
                     max_uses=5,
                     times_used=0,
-                    is_active=True
+                    is_active=True,
                 )
-                db.add(pin)
+            )
 
-        # Handle One-Click Batch Multi-Ward Fee Settlement & Invoice Ledger Update
-        if tx.payment_type == PaymentType.BATCH_SCHOOL_FEES:
-            itemized_invoices = metadata.get("invoices", [])
-            for inv in itemized_invoices:
-                student_uuid = uuid.UUID(inv["student_id"]) if inv.get("student_id") else None
-                invoice_uuid = uuid.UUID(inv["invoice_id"]) if inv.get("invoice_id") else None
-                paid_amt = float(inv["amount"])
+    # Handle One-Click Batch Multi-Ward Fee Settlement & Invoice Ledger Update
+    if tx.payment_type == PaymentType.BATCH_SCHOOL_FEES:
+        itemized_invoices = metadata.get("invoices", [])
+        for inv in itemized_invoices:
+            student_uuid = uuid.UUID(inv["student_id"]) if inv.get("student_id") else None
+            invoice_uuid = uuid.UUID(inv["invoice_id"]) if inv.get("invoice_id") else None
+            paid_amt = float(inv["amount"])
 
-                # Update Ward's Persistent Invoice Ledger
-                if invoice_uuid:
-                    inv_q = select(Invoice).where(Invoice.id == invoice_uuid)
-                    inv_res = await db.execute(inv_q)
-                    invoice = inv_res.scalars().first()
-                    if invoice:
-                        invoice.amount_paid += paid_amt
-                        invoice.status = InvoiceStatus.PAID if invoice.amount_paid >= invoice.total_amount else InvoiceStatus.PARTIALLY_PAID
-                        db.add(invoice)
+            if invoice_uuid:
+                inv_q = select(Invoice).where(Invoice.id == invoice_uuid).with_for_update()
+                inv_res = await db.execute(inv_q)
+                invoice = inv_res.scalars().first()
+                if invoice:
+                    invoice.amount_paid += paid_amt
+                    invoice.status = (
+                        InvoiceStatus.PAID
+                        if invoice.amount_paid >= invoice.total_amount
+                        else InvoiceStatus.PARTIALLY_PAID
+                    )
 
-                # Issue Ward-Segregated Individual Receipt
-                receipt_num = f"RCT-WARD-{''.join(secrets.choice(string.digits) for _ in range(6))}"
-                ward_receipt = PaymentReceipt(
+            receipt_num = f"RCT-WARD-{''.join(secrets.choice(string.digits) for _ in range(6))}"
+            db.add(
+                PaymentReceipt(
                     school_id=tx.school_id,
                     transaction_id=tx.id,
                     student_id=student_uuid,
@@ -337,24 +364,26 @@ async def _process_payment_fulfillment(data: dict, db_factory):
                         "title": inv.get("title", "Term School Fees"),
                         "invoice_id": inv.get("invoice_id"),
                         "batch_reference": tx.reference,
-                        "channel": tx.channel
-                    }
+                        "channel": tx.channel,
+                    },
                 )
-                db.add(ward_receipt)
-        else:
-            # Update Single Invoice Ledger
-            if tx.invoice_id:
-                inv_q = select(Invoice).where(Invoice.id == tx.invoice_id)
-                inv_res = await db.execute(inv_q)
-                invoice = inv_res.scalars().first()
-                if invoice:
-                    invoice.amount_paid += tx.amount_school
-                    invoice.status = InvoiceStatus.PAID if invoice.amount_paid >= invoice.total_amount else InvoiceStatus.PARTIALLY_PAID
-                    db.add(invoice)
+            )
+    else:
+        if tx.invoice_id:
+            inv_q = select(Invoice).where(Invoice.id == tx.invoice_id).with_for_update()
+            inv_res = await db.execute(inv_q)
+            invoice = inv_res.scalars().first()
+            if invoice:
+                invoice.amount_paid += tx.amount_school
+                invoice.status = (
+                    InvoiceStatus.PAID
+                    if invoice.amount_paid >= invoice.total_amount
+                    else InvoiceStatus.PARTIALLY_PAID
+                )
 
-            # Generate Standard Single Receipt
-            receipt_num = f"RCT-{''.join(secrets.choice(string.digits) for _ in range(4))}{uuid.uuid4().hex[:4].upper()}"
-            receipt = PaymentReceipt(
+        receipt_num = f"RCT-{''.join(secrets.choice(string.digits) for _ in range(4))}{uuid.uuid4().hex[:4].upper()}"
+        db.add(
+            PaymentReceipt(
                 school_id=tx.school_id,
                 transaction_id=tx.id,
                 student_id=tx.student_id,
@@ -367,21 +396,20 @@ async def _process_payment_fulfillment(data: dict, db_factory):
                     "amount_school": tx.amount_school,
                     "platform_fee": tx.platform_fee,
                     "reference": tx.reference,
-                    "channel": tx.channel
-                }
+                    "channel": tx.channel,
+                },
             )
-            db.add(receipt)
+        )
 
-        await db.commit()
-        break
+    await db.commit()
 
 
-# --- 4. Webhook Receiver Endpoint ---
+# --- 4. Durable Webhook Receiver Endpoint ---
 @router.post("/webhook", status_code=status.HTTP_200_OK)
 async def paystack_webhook(
     request: Request,
-    background_tasks: BackgroundTasks,
-    x_paystack_signature: str = Header(None)
+    x_paystack_signature: str = Header(None),
+    db: AsyncSession = Depends(get_db),
 ):
     if not x_paystack_signature:
         raise HTTPException(status_code=400, detail="Missing signature header.")
@@ -391,7 +419,7 @@ async def paystack_webhook(
 
     payload = await request.json()
     if payload.get("event") == "charge.success":
-        background_tasks.add_task(_process_payment_fulfillment, payload["data"], get_db)
+        await _process_payment_fulfillment(payload["data"], db)
 
     return {"status": "success", "message": "Webhook processed"}
 
@@ -400,7 +428,7 @@ async def paystack_webhook(
 @router.get("/receipts/{reference}/pdf")
 async def download_payment_receipt_pdf(
     reference: str,
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
 ):
     query = (
         select(PaymentTransaction, School)
@@ -438,13 +466,11 @@ async def download_payment_receipt_pdf(
         payment_type=tx.payment_type.value,
         channel=tx.channel or "Online",
         created_at=tx.created_at,
-        branding=school.branding or {}
+        branding=school.branding or {},
     )
 
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
-        headers={
-            "Content-Disposition": f"attachment; filename=Receipt-{receipt_num}.pdf"
-        }
+        headers={"Content-Disposition": f"attachment; filename=Receipt-{receipt_num}.pdf"},
     )

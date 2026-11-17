@@ -26,9 +26,15 @@ router = APIRouter()
 
 ADMIN_OR_BURSAR = [UserRole.SCHOOL_ADMIN, UserRole.BURSAR, UserRole.SUPER_ADMIN]
 
+
 def _generate_random_pin(length: int = 12) -> str:
     alphabet = string.ascii_uppercase + string.digits
     return ''.join(secrets.choice(alphabet) for _ in range(length))
+
+
+def _generate_serial_number() -> str:
+    return f"SN-{''.join(secrets.choice(string.digits) for _ in range(10))}"
+
 
 # --- 1. Admin Bulk PIN Generation ---
 @router.post("/generate", response_model=PinGenerateResponse, status_code=status.HTTP_201_CREATED)
@@ -38,12 +44,15 @@ async def generate_result_pins(
     current_user: User = Depends(require_roles(ADMIN_OR_BURSAR)),
     db: AsyncSession = Depends(get_db)
 ):
+    batch_no = payload.batch_number or f"BATCH-{uuid.uuid4().hex[:8].upper()}"
     created_pins = []
+
     for _ in range(payload.quantity):
-        pin_code = _generate_random_pin(12)
         pin = ResultPin(
             school_id=tenant_id,
-            pin_code=pin_code,
+            pin_code=_generate_random_pin(12),
+            serial_number=_generate_serial_number(),
+            batch_number=batch_no,
             max_uses=payload.max_uses,
             times_used=0,
             is_active=True
@@ -54,9 +63,10 @@ async def generate_result_pins(
     await db.commit()
     return PinGenerateResponse(
         generated_count=len(created_pins),
-        max_uses_per_pin=payload.max_uses,
-        message=f"Successfully generated {len(created_pins)} scratch PINs."
+        batch_number=batch_no,
+        message=f"Successfully generated {len(created_pins)} scratch PINs (Max uses: {payload.max_uses})."
     )
+
 
 # --- 2. Public / Parent Online PIN Purchase ---
 @router.post("/buy-online", response_model=OnlinePinPurchaseResponse)
@@ -65,20 +75,23 @@ async def buy_pin_online(
     school: School = Depends(get_current_school),
     db: AsyncSession = Depends(get_db)
 ):
-    if not school.settings.get("allow_parent_pin_purchase", True):
+    school_settings = school.settings or {}
+    if not school_settings.get("allow_parent_pin_purchase", True):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Online PIN purchasing is currently disabled by this school."
         )
 
-    pin_price = float(school.settings.get("pin_price_amount", 1500.0))
+    pin_price = float(school_settings.get("pin_price_amount", 1500.0))
     total_amount = pin_price * payload.quantity
+    batch_no = f"ONL-{uuid.uuid4().hex[:6].upper()}"
 
     for _ in range(payload.quantity):
-        pin_code = _generate_random_pin(12)
         new_pin = ResultPin(
             school_id=school.id,
-            pin_code=pin_code,
+            pin_code=_generate_random_pin(12),
+            serial_number=_generate_serial_number(),
+            batch_number=batch_no,
             max_uses=5,
             times_used=0,
             is_active=False
@@ -96,6 +109,7 @@ async def buy_pin_online(
         payment_reference=f"PIN-{uuid.uuid4().hex[:10].upper()}",
         checkout_url=f"https://checkout.paystack.com/pay/{school.slug}-pin-purchase"
     )
+
 
 # --- 3. List School Scratch PINs ---
 @router.get("/", response_model=List[PinResponse])

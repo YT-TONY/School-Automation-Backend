@@ -6,5 +6,9 @@ __pycache__/
 .pytest_cache/
 *.db
 EOF
+.pytest_cache/
+__pycache__/
+.coverage
+htmlcov/
 
 seed_super_admin.py

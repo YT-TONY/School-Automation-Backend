@@ -1,5 +1,3 @@
-# app/models/student.py
-
 from __future__ import annotations
 import uuid
 import enum
@@ -13,10 +11,12 @@ if TYPE_CHECKING:
     from app.models.academic import ClassArm
     from app.models.result import Result
 
+
 class StudentStatus(str, enum.Enum):
     ACTIVE = "ACTIVE"
     GRADUATED = "GRADUATED"
     WITHDRAWN = "WITHDRAWN"
+
 
 class Student(Base):
     __tablename__ = "students"
@@ -36,8 +36,8 @@ class Student(Base):
 
     status: Mapped[StudentStatus] = mapped_column(Enum(StudentStatus, name="student_status_enum"), default=StudentStatus.ACTIVE, nullable=False)
 
-    # Relationships
-    class_arm: Mapped[Optional[ClassArm]] = relationship("ClassArm", back_populates="students")
+    # Relationships (lazy="selectin" prevents async MissingGreenlet errors when accessing student.class_arm)
+    class_arm: Mapped[Optional[ClassArm]] = relationship("ClassArm", back_populates="students", lazy="selectin")
     results: Mapped[List[Result]] = relationship("Result", back_populates="student", cascade="all, delete-orphan")
 
     @property
