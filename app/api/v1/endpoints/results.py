@@ -6,9 +6,10 @@ import uuid
 from typing import List, Dict, Set, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form, Response
 from fastapi.responses import StreamingResponse
-from sqlalchemy import update, func
+from sqlalchemy import update, func, inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
+from sqlalchemy.orm import selectinload
 import openpyxl
 
 from app.core.database import get_db
@@ -40,9 +41,17 @@ from app.schemas.result import (
     RemarkUpdatePayload,
     RemarkResponse,
 )
+from app.schemas.school import DEFAULT_WHITE_LABEL_BRANDING, merge_white_label_dicts
 from app.services.pdf_service import PDFGeneratorService
 
 router = APIRouter()
+
+ADMIN_LEADERSHIP_ROLES = {
+    UserRole.TENANT_ADMIN,
+    UserRole.SCHOOL_ADMIN,
+    UserRole.SUPER_ADMIN,
+    UserRole.PRINCIPAL,
+}
 
 VALID_PREDECESSORS: Dict[ResultStatus, Set[ResultStatus]] = {
     ResultStatus.SUBMITTED_BY_TEACHER: {ResultStatus.DRAFT},
@@ -101,7 +110,7 @@ async def _verify_teacher_assignment(
     tenant_id: uuid.UUID,
     db: AsyncSession
 ):
-    if user.role in [UserRole.SCHOOL_ADMIN, UserRole.SUPER_ADMIN, UserRole.PRINCIPAL] or user.is_exam_officer:
+    if user.role in ADMIN_LEADERSHIP_ROLES or user.is_exam_officer:
         return True
 
     q = select(TeacherAssignment).where(
@@ -149,7 +158,16 @@ async def upload_results(
     entries: List[ResultEntry],
     class_arm_id: uuid.UUID,
     tenant_id: uuid.UUID = Depends(require_tenant_id),
-    current_user: User = Depends(require_roles([UserRole.TEACHER, UserRole.FORM_TEACHER, UserRole.SCHOOL_ADMIN, UserRole.SUPER_ADMIN])),
+    current_user: User = Depends(
+        require_roles([
+            UserRole.TEACHER,
+            UserRole.FORM_TEACHER,
+            UserRole.PRINCIPAL,
+            UserRole.SCHOOL_ADMIN,
+            UserRole.TENANT_ADMIN,
+            UserRole.SUPER_ADMIN,
+        ])
+    ),
     db: AsyncSession = Depends(get_db)
 ):
     if entries:
@@ -192,7 +210,16 @@ async def upload_results_csv(
     session: str = Form(...),
     term: str = Form(...),
     tenant_id: uuid.UUID = Depends(require_tenant_id),
-    current_user: User = Depends(require_roles([UserRole.TEACHER, UserRole.FORM_TEACHER, UserRole.SCHOOL_ADMIN, UserRole.SUPER_ADMIN])),
+    current_user: User = Depends(
+        require_roles([
+            UserRole.TEACHER,
+            UserRole.FORM_TEACHER,
+            UserRole.PRINCIPAL,
+            UserRole.SCHOOL_ADMIN,
+            UserRole.TENANT_ADMIN,
+            UserRole.SUPER_ADMIN,
+        ])
+    ),
     db: AsyncSession = Depends(get_db)
 ):
     await _verify_teacher_assignment(current_user, subject_id, class_arm_id, tenant_id, db)
@@ -261,6 +288,7 @@ async def list_result_audits(
     db: AsyncSession = Depends(get_db)
 ):
     ALLOWED_ROLES = [
+        UserRole.TENANT_ADMIN,
         UserRole.SCHOOL_ADMIN,
         UserRole.SUPER_ADMIN,
         UserRole.PRINCIPAL,
@@ -296,7 +324,15 @@ async def list_result_audits(
 async def update_behavioral_ratings(
     payload: AffectivePsychomotorPayload,
     tenant_id: uuid.UUID = Depends(require_tenant_id),
-    current_user: User = Depends(require_roles([UserRole.FORM_TEACHER, UserRole.SCHOOL_ADMIN, UserRole.PRINCIPAL, UserRole.SUPER_ADMIN])),
+    current_user: User = Depends(
+        require_roles([
+            UserRole.FORM_TEACHER,
+            UserRole.SCHOOL_ADMIN,
+            UserRole.TENANT_ADMIN,
+            UserRole.PRINCIPAL,
+            UserRole.SUPER_ADMIN,
+        ])
+    ),
     db: AsyncSession = Depends(get_db)
 ):
     q = select(AffectivePsychomotorDomain).where(
@@ -393,6 +429,14 @@ async def download_student_report_card_pdf(
     # Enforce Fee Clearance Gate
     await _verify_fee_clearance_for_results(student_id, session, term, tenant_id, db)
 
+    if school.school_group_id and "school_group" in sa_inspect(school).unloaded:
+        sc_res = await db.execute(
+            select(School).options(selectinload(School.school_group)).where(School.id == school.id)
+        )
+        loaded_school = sc_res.scalars().first()
+        if loaded_school:
+            school = loaded_school
+
     student_q = select(Student).where(Student.id == student_id, Student.school_id == tenant_id)
     student_res = await db.execute(student_q)
     student = student_res.scalars().first()
@@ -423,17 +467,24 @@ async def download_student_report_card_pdf(
     ]
 
     class_name = student.class_arm.name if student.class_arm else "General Class"
+    resolved_branding = merge_white_label_dicts(
+        DEFAULT_WHITE_LABEL_BRANDING,
+        school.school_group.branding if school.school_group else None,
+        school.branding,
+    )
 
     pdf_bytes = PDFGeneratorService.generate_result_sheet_pdf(
-        school_name=school.name,
+        school_name=school.full_branch_title,
         student_name=student.full_name,
         admission_number=student.admission_number,
         class_name=class_name,
         session=session,
         term=term,
         results=scores,
-        branding=school.branding or {},
-        student_photo_url=student.photo_url
+        branding=resolved_branding,
+        student_photo_url=student.photo_url,
+        branch_location=school.formatted_location,
+        branch_phone=school.branch_phone,
     )
 
     filename = f"Report_Card_{student.admission_number.replace('/', '_')}_{session}_{term}.pdf"
@@ -449,7 +500,15 @@ async def download_student_report_card_pdf(
 async def update_terminal_remarks(
     payload: RemarkUpdatePayload,
     tenant_id: uuid.UUID = Depends(require_tenant_id),
-    current_user: User = Depends(require_roles([UserRole.FORM_TEACHER, UserRole.SCHOOL_ADMIN, UserRole.PRINCIPAL, UserRole.SUPER_ADMIN])),
+    current_user: User = Depends(
+        require_roles([
+            UserRole.FORM_TEACHER,
+            UserRole.SCHOOL_ADMIN,
+            UserRole.TENANT_ADMIN,
+            UserRole.PRINCIPAL,
+            UserRole.SUPER_ADMIN,
+        ])
+    ),
     db: AsyncSession = Depends(get_db)
 ):
     q = select(TerminalRemark).where(
@@ -499,13 +558,23 @@ async def update_result_status(
     db: AsyncSession = Depends(get_db)
 ):
     target = payload.target_status
-    if target == ResultStatus.COMPILED_BY_CLASS_TEACHER and not (current_user.is_class_teacher or current_user.role in [UserRole.SCHOOL_ADMIN, UserRole.SUPER_ADMIN, UserRole.FORM_TEACHER]):
+    if target == ResultStatus.COMPILED_BY_CLASS_TEACHER and not (
+        current_user.is_class_teacher
+        or current_user.role in [UserRole.TENANT_ADMIN, UserRole.SCHOOL_ADMIN, UserRole.SUPER_ADMIN, UserRole.FORM_TEACHER]
+    ):
         raise HTTPException(status_code=403, detail="Only Form/Class Teachers or Admins can transition results to COMPILED.")
 
-    if target == ResultStatus.APPROVED_BY_VP and not (current_user.role in [UserRole.VICE_PRINCIPAL_ACADEMIC, UserRole.PRINCIPAL, UserRole.SCHOOL_ADMIN, UserRole.SUPER_ADMIN] or current_user.can_approve_results):
+    if target == ResultStatus.APPROVED_BY_VP and not (
+        current_user.role in [UserRole.VICE_PRINCIPAL_ACADEMIC, UserRole.PRINCIPAL, UserRole.TENANT_ADMIN, UserRole.SCHOOL_ADMIN, UserRole.SUPER_ADMIN]
+        or current_user.can_approve_results
+    ):
         raise HTTPException(status_code=403, detail="Only Vice Principals or authorized approvers can approve results.")
 
-    if target == ResultStatus.PUBLISHED and not (current_user.role in [UserRole.VICE_PRINCIPAL_ACADEMIC, UserRole.PRINCIPAL, UserRole.SCHOOL_ADMIN, UserRole.SUPER_ADMIN] or current_user.can_approve_results or current_user.is_exam_officer):
+    if target == ResultStatus.PUBLISHED and not (
+        current_user.role in [UserRole.VICE_PRINCIPAL_ACADEMIC, UserRole.PRINCIPAL, UserRole.TENANT_ADMIN, UserRole.SCHOOL_ADMIN, UserRole.SUPER_ADMIN]
+        or current_user.can_approve_results
+        or current_user.is_exam_officer
+    ):
         raise HTTPException(status_code=403, detail="Only Vice Principals, Exam Officers, or Admins can publish final gradebooks.")
 
     query = select(Result).where(
@@ -531,7 +600,7 @@ async def update_result_status(
     allowed_preds = VALID_PREDECESSORS.get(target, set())
     invalid_transitions = [r for r in existing_results if r.status not in allowed_preds]
 
-    is_admin = current_user.role in [UserRole.SCHOOL_ADMIN, UserRole.SUPER_ADMIN]
+    is_admin = current_user.role in [UserRole.TENANT_ADMIN, UserRole.SCHOOL_ADMIN, UserRole.SUPER_ADMIN]
     if invalid_transitions and not is_admin:
         sample = invalid_transitions[0]
         raise HTTPException(

@@ -14,7 +14,8 @@ from sqlalchemy.future import select
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.tenant import get_current_tenant
-from app.models.user import User, UserRole
+from app.models.school import School
+from app.models.user import User, UserRole, GROUP_SCOPED_ROLES
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 ALGORITHM = "HS256"
@@ -25,11 +26,14 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
 # Optional OAuth2 scheme for guest checkouts (auto_error=False)
 oauth2_scheme_optional = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login", auto_error=False)
 
+
 def verify_password(plain_password: str, hashed_password: str) -> bool:
     return pwd_context.verify(plain_password, hashed_password)
 
+
 def get_password_hash(password: str) -> str:
     return pwd_context.hash(password)
+
 
 def create_access_token(data: Dict[str, Any], expires_delta: Optional[timedelta] = None) -> str:
     to_encode = data.copy()
@@ -37,13 +41,15 @@ def create_access_token(data: Dict[str, Any], expires_delta: Optional[timedelta]
     to_encode.update({"exp": expire})
     return jwt.encode(to_encode, settings.SECRET_KEY, algorithm=ALGORITHM)
 
+
 def decode_access_token(token: str) -> Optional[Dict[str, Any]]:
     try:
         return jwt.decode(token, settings.SECRET_KEY, algorithms=[ALGORITHM])
     except JWTError:
         return None
 
-# --- Strict Authentication Dependency ---
+
+# --- Strict Authentication & Branch/Group Isolation Dependency ---
 async def get_current_user(
     token: str = Depends(oauth2_scheme),
     tenant_id: Optional[uuid.UUID] = Depends(get_current_tenant),
@@ -79,14 +85,28 @@ async def get_current_user(
     if user.role == UserRole.SUPER_ADMIN:
         return user
 
-    # Ensure school staff/students match the active tenant header if present
+    # Validate branch access when X-Tenant-ID (active campus) is supplied
     if tenant_id and user.school_id != tenant_id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="User does not belong to the requested school tenant."
-        )
+        if user.role in GROUP_SCOPED_ROLES and user.school_group_id:
+            branch_res = await db.execute(
+                select(School.id).where(
+                    School.id == tenant_id,
+                    School.school_group_id == user.school_group_id,
+                )
+            )
+            if not branch_res.scalars().first():
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Requested campus does not belong to your school group.",
+                )
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Your staff permissions are restricted to your assigned campus.",
+            )
 
     return user
+
 
 async def get_optional_current_user(
     token: Optional[str] = Depends(oauth2_scheme_optional),
@@ -116,9 +136,14 @@ async def get_optional_current_user(
 
     return None
 
+
 def require_roles(allowed_roles: List[UserRole]):
     async def role_checker(current_user: User = Depends(get_current_user)) -> User:
         if current_user.role == UserRole.SUPER_ADMIN:
+            return current_user
+        if current_user.role == UserRole.TENANT_ADMIN and (
+            UserRole.TENANT_ADMIN in allowed_roles or UserRole.SCHOOL_ADMIN in allowed_roles
+        ):
             return current_user
         if current_user.role not in allowed_roles:
             raise HTTPException(

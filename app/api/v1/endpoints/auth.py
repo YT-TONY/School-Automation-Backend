@@ -10,10 +10,12 @@ from sqlalchemy.future import select
 from app.core.database import get_db
 from app.core.security import verify_password, create_access_token, get_current_user
 from app.core.tenant import get_current_tenant
-from app.models.user import User, UserRole
+from app.models.school import School
+from app.models.user import User, UserRole, GROUP_SCOPED_ROLES
 from app.schemas.auth import TokenResponse, UserResponse
 
 router = APIRouter()
+
 
 @router.post("/login", response_model=TokenResponse)
 async def login(
@@ -39,10 +41,27 @@ async def login(
             detail="Inactive user account."
         )
 
-    # Validate tenant context if explicitly supplied; fall back to user's assigned school_id
+    # Validate branch/group access if X-Tenant-ID (active campus) is supplied
     active_tenant = x_tenant_id or tenant_id
     if user.role != UserRole.SUPER_ADMIN and active_tenant:
-        if user.school_id != active_tenant:
+        if user.role in GROUP_SCOPED_ROLES:
+            if not user.school_group_id:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Account is not linked to a school group."
+                )
+            branch_res = await db.execute(
+                select(School.id).where(
+                    School.id == active_tenant,
+                    School.school_group_id == user.school_group_id,
+                )
+            )
+            if not branch_res.scalars().first():
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="User does not belong to the requested school group."
+                )
+        elif user.school_id != active_tenant:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="User does not belong to the requested school portal."
@@ -50,12 +69,14 @@ async def login(
 
     role_str = user.role.value if hasattr(user.role, "value") else str(user.role)
     school_id_str = str(user.school_id) if user.school_id else None
+    group_id_str = str(user.school_group_id) if user.school_group_id else None
 
     access_token = create_access_token(
         data={
             "sub": str(user.id),
+            "school_group_id": group_id_str,
             "school_id": school_id_str,
-            "role": role_str
+            "role": role_str,
         }
     )
 
@@ -66,6 +87,7 @@ async def login(
         email=user.email,
         role=role_str
     )
+
 
 @router.get("/me", response_model=UserResponse)
 async def get_my_profile(current_user: User = Depends(get_current_user)):

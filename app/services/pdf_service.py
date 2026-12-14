@@ -1,17 +1,18 @@
 # app/services/pdf_service.py
 
 import io
+import os
 import httpx
 from datetime import datetime
 from typing import Optional, List, Dict, Any
-from PIL import Image as PILImage
 from reportlab.lib.pagesizes import letter
 from reportlab.lib import colors
 from reportlab.platypus import (
     SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, HRFlowable, Image as RLImage
 )
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.lib.enums import TA_CENTER, TA_RIGHT, TA_LEFT
+from reportlab.lib.enums import TA_CENTER, TA_LEFT
+
 
 class PDFGeneratorService:
 
@@ -28,7 +29,9 @@ class PDFGeneratorService:
                         img_data = io.BytesIO(res.content)
                         return RLImage(img_data, width=width, height=height)
             else:
-                return RLImage(url, width=width, height=height)
+                local_path = url.lstrip("/") if url.startswith("/") and not os.path.exists(url) else url
+                if os.path.exists(local_path):
+                    return RLImage(local_path, width=width, height=height)
         except Exception as e:
             print(f"[PDF Engine Warning]: Unable to render image from {url}: {str(e)}")
         return None
@@ -47,7 +50,9 @@ class PDFGeneratorService:
         payment_type: str,
         channel: str,
         created_at: datetime,
-        branding: Dict[str, Any]
+        branding: Dict[str, Any],
+        branch_location: Optional[str] = None,
+        branch_phone: Optional[str] = None,
     ) -> bytes:
         buffer = io.BytesIO()
         doc = SimpleDocTemplate(
@@ -56,18 +61,21 @@ class PDFGeneratorService:
             rightMargin=36,
             leftMargin=36,
             topMargin=36,
-            bottomMargin=36
+            bottomMargin=36,
         )
-        
+
         styles = getSampleStyleSheet()
         primary_hex = branding.get("primary_color", "#1E3A8A")
         secondary_hex = branding.get("secondary_color", "#F59E0B")
-        
+
         primary_color = colors.HexColor(primary_hex)
         secondary_color = colors.HexColor(secondary_hex)
 
         title_style = ParagraphStyle(
             'SchoolTitle', parent=styles['Heading1'], fontName='Helvetica-Bold', fontSize=18, leading=22, textColor=primary_color, alignment=TA_LEFT
+        )
+        location_style = ParagraphStyle(
+            'BranchLocation', parent=styles['Normal'], fontName='Helvetica', fontSize=8.5, leading=11, textColor=colors.HexColor("#475569"), alignment=TA_LEFT
         )
         subtitle_style = ParagraphStyle(
             'ReceiptSub', parent=styles['Normal'], fontName='Helvetica-Bold', fontSize=12, leading=15, textColor=secondary_color, alignment=TA_LEFT
@@ -77,15 +85,21 @@ class PDFGeneratorService:
 
         elements = []
 
-        # Logo & School Branding Header
+        # Logo & School/Branch Branding Header
         logo_url = branding.get("logo_url")
         logo_flowable = cls._fetch_image_flowable(logo_url, width=60, height=60)
 
-        header_text_block = [
-            Paragraph(school_name.upper(), title_style),
+        resolved_location = branch_location or branding.get("branch_location")
+        resolved_phone = branch_phone or branding.get("branch_phone")
+
+        header_text_block = [Paragraph(school_name.upper(), title_style)]
+        if resolved_location or resolved_phone:
+            contact_line = " | ".join([p for p in [resolved_location, resolved_phone] if p])
+            header_text_block.append(Paragraph(contact_line, location_style))
+        header_text_block.extend([
             Spacer(1, 3),
-            Paragraph("OFFICIAL PAYMENT RECEIPT", subtitle_style)
-        ]
+            Paragraph("OFFICIAL PAYMENT RECEIPT", subtitle_style),
+        ])
 
         if logo_flowable:
             header_table = Table([[logo_flowable, header_text_block]], colWidths=[70, 470])
@@ -101,16 +115,16 @@ class PDFGeneratorService:
         meta_data = [
             [
                 Paragraph("<b>Receipt No:</b> " + receipt_number, meta_style),
-                Paragraph("<b>Date:</b> " + created_at.strftime("%d %b, %Y %I:%M %p"), meta_style)
+                Paragraph("<b>Date:</b> " + created_at.strftime("%d %b, %Y %I:%M %p"), meta_style),
             ],
             [
                 Paragraph("<b>Transaction Ref:</b> " + reference, meta_style),
-                Paragraph("<b>Payment Channel:</b> " + (channel or "Online Card/Transfer").upper(), meta_style)
+                Paragraph("<b>Payment Channel:</b> " + (channel or "Online Card/Transfer").upper(), meta_style),
             ],
             [
                 Paragraph("<b>Payer Name:</b> " + payer_name, meta_style),
-                Paragraph("<b>Payer Email:</b> " + payer_email, meta_style)
-            ]
+                Paragraph("<b>Payer Email:</b> " + payer_email, meta_style),
+            ],
         ]
         meta_table = Table(meta_data, colWidths=[270, 270])
         meta_table.setStyle(TableStyle([
@@ -125,23 +139,23 @@ class PDFGeneratorService:
             [
                 Paragraph("<b>Item Description</b>", meta_bold),
                 Paragraph("<b>Type</b>", meta_bold),
-                Paragraph("<b>Amount (NGN)</b>", meta_bold)
+                Paragraph("<b>Amount (NGN)</b>", meta_bold),
             ],
             [
                 Paragraph(f"School Fee / Service Payment ({payment_type})", meta_style),
                 Paragraph(payment_type, meta_style),
-                Paragraph(f"₦{amount_school:,.2f}", meta_style)
+                Paragraph(f"₦{amount_school:,.2f}", meta_style),
             ],
             [
                 Paragraph("Platform Gateway & Processing Fee", meta_style),
                 Paragraph("PROCESSING", meta_style),
-                Paragraph(f"₦{platform_fee:,.2f}", meta_style)
+                Paragraph(f"₦{platform_fee:,.2f}", meta_style),
             ],
             [
                 Paragraph("<b>TOTAL AMOUNT PAID</b>", meta_bold),
                 Paragraph("", meta_style),
-                Paragraph(f"<b>₦{amount_total:,.2f}</b>", meta_bold)
-            ]
+                Paragraph(f"<b>₦{amount_total:,.2f}</b>", meta_bold),
+            ],
         ]
 
         summary_table = Table(table_data, colWidths=[260, 140, 140])
@@ -178,7 +192,9 @@ class PDFGeneratorService:
         term: str,
         results: List[Dict[str, Any]],
         branding: Dict[str, Any],
-        student_photo_url: Optional[str] = None
+        student_photo_url: Optional[str] = None,
+        branch_location: Optional[str] = None,
+        branch_phone: Optional[str] = None,
     ) -> bytes:
         buffer = io.BytesIO()
         doc = SimpleDocTemplate(
@@ -187,7 +203,7 @@ class PDFGeneratorService:
             rightMargin=36,
             leftMargin=36,
             topMargin=36,
-            bottomMargin=36
+            bottomMargin=36,
         )
 
         styles = getSampleStyleSheet()
@@ -198,21 +214,29 @@ class PDFGeneratorService:
         secondary_color = colors.HexColor(secondary_hex)
 
         title_style = ParagraphStyle('SchoolTitle', parent=styles['Heading1'], fontName='Helvetica-Bold', fontSize=18, leading=22, textColor=primary_color, alignment=TA_CENTER)
+        location_style = ParagraphStyle('CampusLocation', parent=styles['Normal'], fontName='Helvetica', fontSize=8.5, leading=11, alignment=TA_CENTER, textColor=colors.HexColor("#475569"))
         subtitle_style = ParagraphStyle('ResultSub', parent=styles['Normal'], fontName='Helvetica-Bold', fontSize=11, leading=14, textColor=secondary_color, alignment=TA_CENTER)
         cell_style = ParagraphStyle('Cell', parent=styles['Normal'], fontName='Helvetica', fontSize=9, leading=12)
         cell_bold = ParagraphStyle('CellB', parent=styles['Normal'], fontName='Helvetica-Bold', fontSize=9, leading=12)
 
         elements = []
 
-        # 1. School Header Block with Logo
+        # 1. School & Branch Header Block with Logo
         logo_flowable = cls._fetch_image_flowable(branding.get("logo_url"), width=55, height=55)
-        
-        header_text = [
-            Paragraph(school_name.upper(), title_style),
+
+        resolved_location = branch_location or branding.get("branch_location")
+        resolved_phone = branch_phone or branding.get("branch_phone")
+
+        header_text = [Paragraph(school_name.upper(), title_style)]
+        if resolved_location or resolved_phone:
+            contact_line = " | ".join([p for p in [resolved_location, resolved_phone] if p])
+            header_text.append(Paragraph(contact_line, location_style))
+
+        header_text.extend([
             Paragraph(f'"{branding.get("motto", "Excellence & Knowledge")}"', ParagraphStyle('Motto', parent=styles['Normal'], fontName='Helvetica-Oblique', fontSize=8, alignment=TA_CENTER, textColor=colors.HexColor("#64748B"))),
             Spacer(1, 3),
-            Paragraph(f"OFFICIAL STUDENT REPORT CARD ({session.upper()} - {term.upper()})", subtitle_style)
-        ]
+            Paragraph(f"OFFICIAL STUDENT REPORT CARD ({session.upper()} - {term.upper()})", subtitle_style),
+        ])
 
         if logo_flowable:
             head_table = Table([[logo_flowable, header_text]], colWidths=[65, 475])
@@ -229,7 +253,7 @@ class PDFGeneratorService:
 
         student_info_rows = [
             [Paragraph(f"<b>Student Name:</b> {student_name}", cell_style), Paragraph(f"<b>Admission No:</b> {admission_number}", cell_style)],
-            [Paragraph(f"<b>Class:</b> {class_name}", cell_style), Paragraph(f"<b>Session / Term:</b> {session} ({term})", cell_style)]
+            [Paragraph(f"<b>Class:</b> {class_name}", cell_style), Paragraph(f"<b>Session / Term:</b> {session} ({term})", cell_style)],
         ]
         info_table = Table(student_info_rows, colWidths=[240, 230])
         info_table.setStyle(TableStyle([('VALIGN', (0, 0), (-1, -1), 'MIDDLE'), ('BOTTOMPADDING', (0, 0), (-1, -1), 4)]))
@@ -238,7 +262,7 @@ class PDFGeneratorService:
             profile_grid = Table([[info_table, photo_flowable]], colWidths=[470, 70])
             profile_grid.setStyle(TableStyle([
                 ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-                ('ALIGN', (1, 0), (1, 0), 'RIGHT')
+                ('ALIGN', (1, 0), (1, 0), 'RIGHT'),
             ]))
             elements.append(profile_grid)
         else:
@@ -252,7 +276,7 @@ class PDFGeneratorService:
             Paragraph("<b>CA (40)</b>", cell_bold),
             Paragraph("<b>Exam (60)</b>", cell_bold),
             Paragraph("<b>Total (100)</b>", cell_bold),
-            Paragraph("<b>Grade</b>", cell_bold)
+            Paragraph("<b>Grade</b>", cell_bold),
         ]
         table_rows = [headers]
 
@@ -268,7 +292,7 @@ class PDFGeneratorService:
                 Paragraph(f"{ca:.1f}", cell_style),
                 Paragraph(f"{exam:.1f}", cell_style),
                 Paragraph(f"{total:.1f}%", cell_bold),
-                Paragraph(r.get("grade", "N/A"), cell_bold)
+                Paragraph(r.get("grade", "N/A"), cell_bold),
             ])
 
         avg_score = total_accumulated / len(results) if results else 0.0
@@ -279,7 +303,7 @@ class PDFGeneratorService:
             Paragraph("", cell_style),
             Paragraph("", cell_style),
             Paragraph(f"<b>Avg: {avg_score:.1f}%</b>", cell_bold),
-            Paragraph(f"<b>Total: {total_accumulated:.1f}</b>", cell_bold)
+            Paragraph(f"<b>Total: {total_accumulated:.1f}</b>", cell_bold),
         ])
 
         results_table = Table(table_rows, colWidths=[200, 80, 80, 90, 90])

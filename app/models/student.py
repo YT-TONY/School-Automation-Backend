@@ -1,3 +1,5 @@
+# app/models/student.py
+
 from __future__ import annotations
 import uuid
 import enum
@@ -10,6 +12,7 @@ from app.core.database import Base
 if TYPE_CHECKING:
     from app.models.academic import ClassArm
     from app.models.result import Result
+    from app.models.school import School
 
 
 class StudentStatus(str, enum.Enum):
@@ -36,7 +39,8 @@ class Student(Base):
 
     status: Mapped[StudentStatus] = mapped_column(Enum(StudentStatus, name="student_status_enum"), default=StudentStatus.ACTIVE, nullable=False)
 
-    # Relationships (lazy="selectin" prevents async MissingGreenlet errors when accessing student.class_arm)
+    # Relationships (lazy="selectin" prevents async MissingGreenlet errors)
+    school: Mapped[Optional[School]] = relationship("School", lazy="selectin")
     class_arm: Mapped[Optional[ClassArm]] = relationship("ClassArm", back_populates="students", lazy="selectin")
     results: Mapped[List[Result]] = relationship("Result", back_populates="student", cascade="all, delete-orphan")
 
@@ -45,6 +49,14 @@ class Student(Base):
         if self.middle_name:
             return f"{self.first_name} {self.middle_name} {self.last_name}"
         return f"{self.first_name} {self.last_name}"
+
+    @property
+    def branch_name(self) -> Optional[str]:
+        return self.school.branch_name if self.school else None
+
+    @property
+    def branch_location(self) -> Optional[str]:
+        return self.school.formatted_location if self.school else None
 
     __table_args__ = (
         Index("idx_student_school_admission", "school_id", "admission_number", unique=True),

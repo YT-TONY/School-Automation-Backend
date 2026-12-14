@@ -23,7 +23,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Multi-Tenant School Platform API",
-    description="Backend API supporting dynamic white-label school portals and PIN result checking.",
+    description="Backend API supporting dynamic white-label school portals, multi-branch groups, and PIN result checking.",
     version="1.0.0",
     lifespan=lifespan,
 )
