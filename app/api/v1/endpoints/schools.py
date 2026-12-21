@@ -15,6 +15,8 @@ from app.models.user import User, UserRole
 from app.schemas.school import (
     SchoolConfigResponse,
     SchoolWhiteLabelUpdateRequest,
+    apply_jsonb_patch,
+    validate_settings_patch,
 )
 
 router = APIRouter()
@@ -39,7 +41,7 @@ async def get_school_public_config(
     current_school: School = Depends(get_current_school),
     db: AsyncSession = Depends(get_db),
 ):
-    """Returns white-label branding (colors, logo, motto, template), campus location, and rule configuration."""
+    """Returns white-label branding, surface preset tokens, CMS/admissions configs, and campus info."""
     school = await _load_school_with_group(current_school, db)
     return SchoolConfigResponse.model_validate(school)
 
@@ -76,7 +78,6 @@ async def resolve_white_label_portal(
     )
     school = res.scalars().first()
 
-    # Fallback: match against SchoolGroup custom domain or slug and return its head-office campus
     if not school:
         group_conditions = []
         if slug:
@@ -114,11 +115,24 @@ async def update_school_white_label_branding(
     ),
     db: AsyncSession = Depends(get_db),
 ):
-    """Updates white-label colors, logo, favicon, motto, report card template, custom domain, or operational rules."""
+    """Deep-merges white-label branding, dynamic UI presets, CMS/admissions configs, or operational rules."""
     school = await _load_school_with_group(current_school, db)
 
     branding_patch = payload.branding.model_dump(exclude_unset=True) if payload.branding else {}
-    settings_patch = payload.settings or {}
+    settings_patch = validate_settings_patch(payload.settings) if payload.settings else {}
+
+    if payload.intro_site_config is not None:
+        settings_patch = apply_jsonb_patch(
+            settings_patch,
+            {"intro_site_config": payload.intro_site_config.model_dump(exclude_unset=True)},
+        )
+    if payload.admissions_config is not None:
+        settings_patch = apply_jsonb_patch(
+            settings_patch,
+            {"admissions_config": payload.admissions_config.model_dump(exclude_unset=True)},
+        )
+    if payload.has_intro_website is not None:
+        settings_patch["has_intro_website"] = payload.has_intro_website
 
     if payload.custom_domain is not None:
         school.custom_domain = payload.custom_domain.strip().lower() or None
@@ -127,31 +141,30 @@ async def update_school_white_label_branding(
         school.school_type = payload.school_type
 
     if branding_patch:
-        school.branding = {**(school.branding or {}), **branding_patch}
+        school.branding = apply_jsonb_patch(school.branding, branding_patch)
 
     if settings_patch:
-        school.settings = {**(school.settings or {}), **settings_patch}
+        school.settings = apply_jsonb_patch(school.settings, settings_patch)
 
-    # Group Proprietor (TENANT_ADMIN) can propagate white-label brand updates across the entire SchoolGroup
     if payload.apply_to_all_branches and school.school_group:
         if current_user.role not in (UserRole.TENANT_ADMIN, UserRole.SUPER_ADMIN):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Only the Group Proprietor (TENANT_ADMIN) can push white-label branding to all campuses.",
+                detail="Only the Group Proprietor (TENANT_ADMIN) or SUPER_ADMIN can push branding to all campuses.",
             )
 
         group = school.school_group
         if branding_patch:
-            group.branding = {**(group.branding or {}), **branding_patch}
+            group.branding = apply_jsonb_patch(group.branding, branding_patch)
         if settings_patch:
-            group.settings = {**(group.settings or {}), **settings_patch}
+            group.settings = apply_jsonb_patch(group.settings, settings_patch)
 
         branches_res = await db.execute(select(School).where(School.school_group_id == group.id))
         for branch in branches_res.scalars().all():
             if branding_patch:
-                branch.branding = {**(branch.branding or {}), **branding_patch}
+                branch.branding = apply_jsonb_patch(branch.branding, branding_patch)
             if settings_patch:
-                branch.settings = {**(branch.settings or {}), **settings_patch}
+                branch.settings = apply_jsonb_patch(branch.settings, settings_patch)
 
     await db.commit()
     await db.refresh(school)

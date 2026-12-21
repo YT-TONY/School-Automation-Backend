@@ -3,8 +3,13 @@
 import uuid
 from datetime import datetime
 from typing import Dict, Any, Optional
-from pydantic import BaseModel, ConfigDict, EmailStr
-from app.models.school import SettlementMode
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from app.models.school import SchoolType, SettlementMode
+from app.schemas.school import (
+    AdmissionsConfigPayload,
+    IntroSiteConfigPayload,
+    WhiteLabelBrandingPayload,
+)
 
 
 class SchoolOnboardCreate(BaseModel):
@@ -27,6 +32,7 @@ class SchoolOnboardCreate(BaseModel):
 
     branding: Optional[Dict[str, Any]] = None
     settings: Optional[Dict[str, Any]] = None
+    has_intro_website: bool = False
 
     # Primary Tenant / School Admin Credentials
     admin_email: EmailStr
@@ -54,3 +60,42 @@ class SchoolOnboardResponse(BaseModel):
     created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class AdminSchoolListItem(BaseModel):
+    id: uuid.UUID
+    school_group_id: Optional[uuid.UUID] = None
+    name: str
+    branch_name: str
+    branch_code: str
+    is_head_office: bool
+    slug: str
+    subdomain: Optional[str] = None
+    custom_domain: Optional[str] = None
+    tier: int
+    max_branches: Optional[int] = None
+    is_active: bool
+    status: str
+    has_intro_website: bool = False
+    formatted_location: Optional[str] = None
+    branding: Dict[str, Any]
+    settings: Dict[str, Any]
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class AdminSchoolConfigUpdateRequest(BaseModel):
+    branding: Optional[WhiteLabelBrandingPayload] = None
+    settings: Optional[Dict[str, Any]] = None
+    intro_site_config: Optional[IntroSiteConfigPayload] = None
+    admissions_config: Optional[AdmissionsConfigPayload] = None
+    has_intro_website: Optional[bool] = None
+    custom_domain: Optional[str] = None
+    school_type: Optional[SchoolType] = None
+    is_active: Optional[bool] = None
+    apply_to_all_branches: bool = Field(
+        default=False,
+        description="When true, propagates branding/settings updates to the SchoolGroup and all sibling branches.",
+    )

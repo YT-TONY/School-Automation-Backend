@@ -1,4 +1,4 @@
-#app/models/user.py
+# app/models/user.py
 
 from __future__ import annotations
 import uuid
@@ -66,6 +66,9 @@ class User(Base):
         Enum(UserRole, name="user_role_enum"), nullable=False, default=UserRole.TEACHER
     )
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    must_change_password: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
 
     # Branch-Scoped Dynamic Admin Toggleable Permission Flags (apply strictly to user.school_id)
     is_exam_officer: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)

@@ -43,6 +43,7 @@ class UserResponse(BaseModel):
     staff_title: Optional[str] = None
     role: UserRole
     is_active: bool
+    must_change_password: bool = False
     is_exam_officer: bool
     is_class_teacher: bool
     can_enroll_students: bool

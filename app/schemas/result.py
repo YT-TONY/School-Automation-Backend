@@ -5,6 +5,7 @@ from typing import List, Optional, Dict
 from pydantic import BaseModel, Field
 from app.models.result import ResultStatus
 
+
 class ResultEntry(BaseModel):
     student_id: uuid.UUID
     subject_id: uuid.UUID
@@ -16,6 +17,7 @@ class ResultEntry(BaseModel):
     ca_score: Optional[float] = Field(default=None, ge=0.0, le=100.0)
     exam_score: float = Field(default=0.0, ge=0.0, le=100.0)
 
+
 class ResultStatusUpdate(BaseModel):
     session: str
     term: str
@@ -23,16 +25,19 @@ class ResultStatusUpdate(BaseModel):
     class_arm_id: Optional[uuid.UUID] = None
     student_id: Optional[uuid.UUID] = None
 
+
 class StatusUpdateResponse(BaseModel):
     updated_count: int
     new_status: ResultStatus
     message: str
+
 
 class CheckResultRequest(BaseModel):
     admission_number: str
     pin_code: str
     session: str
     term: str
+
 
 class ScoreDetail(BaseModel):
     subject_id: uuid.UUID
@@ -45,7 +50,9 @@ class ScoreDetail(BaseModel):
     exam_score: float
     total_score: float
     grade: Optional[str] = None
+    teacher_remark: Optional[str] = None
     status: ResultStatus
+
 
 class StudentResultSheet(BaseModel):
     student_id: uuid.UUID
@@ -58,7 +65,10 @@ class StudentResultSheet(BaseModel):
     term_average: Optional[float] = None
     strongest_subject: Optional[str] = None
     weakest_subject: Optional[str] = None
+    form_teacher_remark: Optional[str] = None
+    principal_remark: Optional[str] = None
     results: List[ScoreDetail]
+
 
 class BroadsheetRow(BaseModel):
     student_id: uuid.UUID
@@ -68,6 +78,8 @@ class BroadsheetRow(BaseModel):
     total_aggregate: float
     average_score: float
     position: int
+    form_teacher_remark: Optional[str] = None
+
 
 class BroadsheetResponse(BaseModel):
     class_arm_id: uuid.UUID
@@ -75,8 +87,8 @@ class BroadsheetResponse(BaseModel):
     term: str
     subjects: List[Dict[str, str]]
     rows: List[BroadsheetRow]
-    
-    
+
+
 # --- Remarks Schema ---
 class RemarkUpdatePayload(BaseModel):
     student_id: uuid.UUID
@@ -84,6 +96,7 @@ class RemarkUpdatePayload(BaseModel):
     term: str
     form_teacher_remark: Optional[str] = None
     principal_remark: Optional[str] = None
+
 
 class RemarkResponse(BaseModel):
     student_id: uuid.UUID
