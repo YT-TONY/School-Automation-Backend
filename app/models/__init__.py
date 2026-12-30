@@ -1,7 +1,7 @@
 # app/models/__init__.py
 
 from app.core.database import Base
-from app.models.school import School
+from app.models.school import School, SchoolGroup, SchoolType
 from app.models.user import User, UserRole
 from app.models.academic import ClassArm, Subject
 from app.models.student import Student, StudentStatus
@@ -17,10 +17,20 @@ from app.models.psychomotor import AffectivePsychomotorDomain
 from app.models.hostel import Hostel, HostelRoom, BedAllocation, ReservationStatus
 from app.models.grading import GradingScale
 from app.models.payment import PaymentTransaction, PaymentReceipt, PaymentStatus, PaymentType
+from app.models.onboarding_job import (
+    OnboardingJob,
+    OnboardingJobRecipient,
+    OnboardingJobStatus,
+    OnboardingHandoffStatus,
+    OnboardingRecipientStatus,
+)
+from app.models.admission import AdmissionAppointment
 
 __all__ = [
     "Base",
     "School",
+    "SchoolGroup",
+    "SchoolType",
     "User",
     "UserRole",
     "ClassArm",
@@ -49,4 +59,10 @@ __all__ = [
     "PaymentReceipt",
     "PaymentStatus",
     "PaymentType",
+    "OnboardingJob",
+    "OnboardingJobRecipient",
+    "OnboardingJobStatus",
+    "OnboardingHandoffStatus",
+    "OnboardingRecipientStatus",
+    "AdmissionAppointment",
 ]

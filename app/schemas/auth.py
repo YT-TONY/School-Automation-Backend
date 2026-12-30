@@ -40,3 +40,20 @@ class ChangePasswordRequest(BaseModel):
 class ChangePasswordResponse(BaseModel):
     message: str
     must_change_password: bool = False
+
+
+class ActivateByTokenRequest(BaseModel):
+    token: str = Field(..., min_length=10)
+    new_password: str = Field(..., min_length=8, max_length=128)
+
+
+class PtaActivateRequest(BaseModel):
+    phone_number: str = Field(..., min_length=10, max_length=20)
+    admission_number: str = Field(..., min_length=1, max_length=50)
+    new_password: str = Field(..., min_length=8, max_length=128)
+
+
+class ActivationResponse(BaseModel):
+    message: str
+    email: EmailStr
+    must_change_password: bool = False

@@ -68,6 +68,9 @@ DEFAULT_WHITE_LABEL_BRANDING: Dict[str, Any] = {
     "favicon_url": None,
     "motto": None,
     "report_card_template": "standard_v1",
+    # CamelCase color aliases synced with primary_color / secondary_color
+    "primaryColor": "#1E3A8A",
+    "accentColor": "#F59E0B",
     # Dynamic UI & surface preset keys (frontend sync)
     "surfaceStyle": "soft",
     "glassTintStrength": "medium",
@@ -122,6 +125,66 @@ def merge_white_label_dicts(
         return result
 
     return _merge(_merge(defaults, group_values), branch_values)
+
+
+def normalize_branding_patch(branding_patch: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    Keeps primary_color <-> primaryColor and secondary_color <-> accentColor synced on write.
+    Leaves explicit None resets untouched when both sides of a pair are None.
+    """
+    patch = copy.deepcopy(branding_patch or {})
+
+    if patch.get("primaryColor") is not None and patch.get("primary_color") is None:
+        patch["primary_color"] = patch["primaryColor"]
+    elif patch.get("primary_color") is not None and patch.get("primaryColor") is None:
+        patch["primaryColor"] = patch["primary_color"]
+
+    if patch.get("accentColor") is not None and patch.get("secondary_color") is None:
+        patch["secondary_color"] = patch["accentColor"]
+    elif patch.get("secondary_color") is not None and patch.get("accentColor") is None:
+        patch["accentColor"] = patch["secondary_color"]
+
+    return patch
+
+
+def resolve_white_label_branding(
+    group_values: Optional[Dict[str, Any]],
+    branch_values: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """
+    Resolves branding with inheritance and keeps primaryColor/accentColor aligned
+    with whichever key was actually set on the branch or group (never shadowed by defaults).
+    """
+    resolved = merge_white_label_dicts(
+        DEFAULT_WHITE_LABEL_BRANDING,
+        group_values,
+        branch_values,
+    )
+    g = group_values or {}
+    b = branch_values or {}
+
+    primary = (
+        b.get("primaryColor")
+        or b.get("primary_color")
+        or g.get("primaryColor")
+        or g.get("primary_color")
+        or resolved.get("primary_color")
+        or "#1E3A8A"
+    )
+    accent = (
+        b.get("accentColor")
+        or b.get("secondary_color")
+        or g.get("accentColor")
+        or g.get("secondary_color")
+        or resolved.get("secondary_color")
+        or "#F59E0B"
+    )
+
+    resolved["primary_color"] = primary
+    resolved["primaryColor"] = primary
+    resolved["secondary_color"] = accent
+    resolved["accentColor"] = accent
+    return resolved
 
 
 def apply_jsonb_patch(
@@ -334,7 +397,9 @@ class AdmissionsConfigPayload(_FlexModel):
 
 class WhiteLabelBrandingPayload(_FlexModel):
     primary_color: Optional[str] = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
+    primaryColor: Optional[str] = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
     secondary_color: Optional[str] = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
+    accentColor: Optional[str] = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
     background_color: Optional[str] = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
     logo_url: Optional[str] = None
     favicon_url: Optional[str] = None
@@ -434,8 +499,7 @@ class SchoolConfigResponse(BaseModel):
         unloaded = sa_inspect(data).unloaded
         group = None if "school_group" in unloaded else getattr(data, "school_group", None)
 
-        resolved_branding = merge_white_label_dicts(
-            DEFAULT_WHITE_LABEL_BRANDING,
+        resolved_branding = resolve_white_label_branding(
             group.branding if group else None,
             data.branding,
         )

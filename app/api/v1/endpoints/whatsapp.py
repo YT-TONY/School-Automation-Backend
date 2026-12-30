@@ -1,61 +1,107 @@
 # app/api/v1/endpoints/whatsapp.py
 
-from fastapi import APIRouter, Depends, Query, Request, HTTPException, status, BackgroundTasks
+import hashlib
+import hmac
+import json
+import logging
+from typing import Optional
+
+from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Query, Request, status
 from fastapi.responses import PlainTextResponse
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.database import get_db
+from app.core.database import AsyncSessionLocal
 from app.services.whatsapp import WhatsAppBotService
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
-async def _async_process_webhook_payload(payload: dict, db_factory):
-    async for db in db_factory():
-        try:
-            entries = payload.get("entry", [])
-            for entry in entries:
-                changes = entry.get("changes", [])
-                for change in changes:
-                    value = change.get("value", {})
-                    metadata = value.get("metadata", {})
-                    phone_number_id = metadata.get("phone_number_id")
-                    messages = value.get("messages", [])
 
-                    for msg in messages:
+def _verify_meta_signature(raw_body: bytes, signature_header: Optional[str]) -> bool:
+    app_secret = settings.WHATSAPP_APP_SECRET
+    if not app_secret:
+        if settings.ENVIRONMENT == "production":
+            logger.error("WHATSAPP_APP_SECRET is not configured in production; rejecting webhook.")
+            return False
+        return True
+
+    if not signature_header or not signature_header.startswith("sha256="):
+        return False
+
+    expected = "sha256=" + hmac.new(
+        app_secret.encode("utf-8"),
+        raw_body,
+        hashlib.sha256,
+    ).hexdigest()
+    return hmac.compare_digest(expected, signature_header.strip())
+
+
+async def _async_process_webhook_payload(payload: dict) -> None:
+    async with AsyncSessionLocal() as db:
+        for entry in payload.get("entry", []):
+            for change in entry.get("changes", []):
+                value = change.get("value") or {}
+                phone_number_id = (value.get("metadata") or {}).get("phone_number_id")
+                messages = value.get("messages") or []
+                if not phone_number_id or not messages:
+                    continue
+
+                for msg in messages:
+                    try:
                         await WhatsAppBotService.process_incoming_message(msg, phone_number_id, db)
-        except Exception as e:
-            print(f"[WhatsApp Webhook Processing Exception]: {str(e)}")
-        break
+                    except Exception:
+                        await db.rollback()
+                        logger.exception(
+                            "WhatsApp message processing failed (phone_number_id=%s, msg_id=%s)",
+                            phone_number_id,
+                            msg.get("id"),
+                        )
+
 
 # --- 1. Meta Webhook Handshake Verification Endpoint ---
 @router.get("/webhook")
 async def verify_whatsapp_webhook(
-    mode: str = Query(None, alias="hub.mode"),
-    token: str = Query(None, alias="hub.verify_token"),
-    challenge: str = Query(None, alias="hub.challenge")
+    mode: Optional[str] = Query(default=None, alias="hub.mode"),
+    token: Optional[str] = Query(default=None, alias="hub.verify_token"),
+    challenge: Optional[str] = Query(default=None, alias="hub.challenge"),
 ):
-    if mode == "subscribe" and token == settings.WHATSAPP_VERIFY_TOKEN:
-        # Meta expects the exact challenge returned as a raw plain text string
+    verify_token = settings.WHATSAPP_VERIFY_TOKEN
+    if (
+        mode == "subscribe"
+        and verify_token
+        and token
+        and challenge is not None
+        and hmac.compare_digest(token, verify_token)
+    ):
         return PlainTextResponse(content=challenge)
-    
+
     raise HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
-        detail="Verification token mismatch."
+        detail="Verification token mismatch.",
     )
 
-# --- 2. Non-Blocking High-Traffic Inbound Message Endpoint (<20ms response time) ---
+
+# --- 2. Non-Blocking Inbound Message Endpoint ---
 @router.post("/webhook", status_code=status.HTTP_200_OK)
 async def receive_whatsapp_message(
     request: Request,
-    background_tasks: BackgroundTasks
+    background_tasks: BackgroundTasks,
+    x_hub_signature_256: Optional[str] = Header(default=None, alias="X-Hub-Signature-256"),
 ):
+    raw_body = await request.body()
+    if not _verify_meta_signature(raw_body, x_hub_signature_256):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid Meta webhook signature.",
+        )
+
     try:
-        payload = await request.json()
-    except Exception:
+        payload = json.loads(raw_body or b"{}")
+    except json.JSONDecodeError:
         return {"status": "ignored"}
 
-    # Offload execution to background thread immediately so Meta receives HTTP 200 OK under 20ms
-    background_tasks.add_task(_async_process_webhook_payload, payload, get_db)
-    
+    if "object" in payload and payload["object"] != "whatsapp_business_account":
+        return {"status": "ignored"}
+
+    background_tasks.add_task(_async_process_webhook_payload, payload)
     return {"status": "success"}

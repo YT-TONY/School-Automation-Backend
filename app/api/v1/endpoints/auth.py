@@ -4,6 +4,7 @@ import uuid
 from typing import Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, status
 from fastapi.security import OAuth2PasswordRequestForm
+from sqlalchemy import case, func, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
@@ -24,6 +25,20 @@ from app.schemas.auth import (
     UserResponse,
 )
 
+
+import re
+from app.models.parent import ParentStudentLink
+from app.models.student import Student
+from app.schemas.auth import (
+    ActivateByTokenRequest,
+    ActivationResponse,
+    ChangePasswordRequest,
+    ChangePasswordResponse,
+    PtaActivateRequest,
+    TokenResponse,
+    UserResponse,
+)
+
 router = APIRouter()
 
 
@@ -34,9 +49,62 @@ async def login(
     tenant_id: Optional[uuid.UUID] = Depends(get_current_tenant),
     db: AsyncSession = Depends(get_db),
 ):
-    query = select(User).where(User.email == form_data.username)
-    result = await db.execute(query)
-    user = result.scalars().first()
+    normalized_email = form_data.username.strip().lower()
+    active_tenant = x_tenant_id or tenant_id
+
+    if active_tenant:
+        school_res = await db.execute(
+            select(School.id, School.school_group_id).where(School.id == active_tenant)
+        )
+        school_row = school_res.first()
+        active_group_id = school_row.school_group_id if school_row else None
+
+        tenant_filters = [User.role == UserRole.SUPER_ADMIN]
+        if school_row is not None:
+            # Exact campus account (staff, student, campus admin)
+            tenant_filters.append(User.school_id == active_tenant)
+            # Group-scoped account belonging to this campus's school group
+            if active_group_id is not None:
+                tenant_filters.append(
+                    (User.school_id.is_(None)) & (User.school_group_id == active_group_id)
+                )
+
+        # Deterministic precedence: exact branch match, then group account, then SUPER_ADMIN
+        priority = case(
+            (User.school_id == active_tenant, 0),
+            (
+                (User.school_id.is_(None)) & (User.school_group_id == active_group_id),
+                1,
+            )
+            if active_group_id is not None
+            else (User.role == UserRole.SUPER_ADMIN, 2),
+            else_=2,
+        )
+
+        query = (
+            select(User)
+            .where(func.lower(User.email) == normalized_email, or_(*tenant_filters))
+            .order_by(priority)
+        )
+        user = (await db.execute(query)).scalars().first()
+    else:
+        # No tenant header/host (e.g. central admin or Swagger /docs testing)
+        matches = (
+            await db.execute(
+                select(User)
+                .where(func.lower(User.email) == normalized_email)
+                .limit(2)
+            )
+        ).scalars().all()
+        if len(matches) > 1:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "Multiple accounts use this email. "
+                    "Please sign in through your school portal URL (or pass X-Tenant-ID)."
+                ),
+            )
+        user = matches[0] if matches else None
 
     if not user or not verify_password(form_data.password, user.hashed_password):
         raise HTTPException(
@@ -51,8 +119,7 @@ async def login(
             detail="Inactive user account.",
         )
 
-    # Validate branch/group access if X-Tenant-ID (active campus) is supplied
-    active_tenant = x_tenant_id or tenant_id
+    # Final safety guard on branch/group membership when active_tenant is supplied
     if user.role != UserRole.SUPER_ADMIN and active_tenant:
         if user.role in GROUP_SCOPED_ROLES:
             if not user.school_group_id:
@@ -131,5 +198,108 @@ async def change_password(
 
     return ChangePasswordResponse(
         message="Password updated successfully.",
+        must_change_password=False,
+    )
+    
+def _nigerian_phone_candidates(raw_phone: str) -> Optional[set[str]]:
+    digits = re.sub(r"\D", "", raw_phone or "")
+    if not digits:
+        return None
+    if digits.startswith("2340") and len(digits) == 14:
+        national = digits[4:]
+    elif digits.startswith("234") and len(digits) == 13:
+        national = digits[3:]
+    elif digits.startswith("0") and len(digits) == 11:
+        national = digits[1:]
+    elif len(digits) == 10:
+        national = digits
+    elif 10 <= len(digits) <= 13:
+        return {digits}
+    else:
+        return None
+    return {f"234{national}", f"0{national}", national, f"2340{national}"}
+
+
+@router.post("/activate/pta", response_model=ActivationResponse)
+async def activate_account_via_pta(
+    payload: PtaActivateRequest,
+    x_tenant_id: Optional[uuid.UUID] = Header(None, alias="X-Tenant-ID"),
+    tenant_id: Optional[uuid.UUID] = Depends(get_current_tenant),
+    db: AsyncSession = Depends(get_db),
+):
+    active_tenant = x_tenant_id or tenant_id
+    if not active_tenant:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please open this activation link from your school's portal (or pass X-Tenant-ID).",
+        )
+
+    phone_candidates = _nigerian_phone_candidates(payload.phone_number)
+    if not phone_candidates:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Enter a valid phone number.",
+        )
+
+    normalized_admission = payload.admission_number.strip().lower()
+
+    rows = (
+        await db.execute(
+            select(User, Student)
+            .join(ParentStudentLink, ParentStudentLink.parent_id == User.id)
+            .join(Student, Student.id == ParentStudentLink.student_id)
+            .where(
+                ParentStudentLink.school_id == active_tenant,
+                Student.school_id == active_tenant,
+                func.lower(func.btrim(Student.admission_number)) == normalized_admission,
+                User.role == UserRole.PARENT,
+            )
+            .with_for_update(of=User)
+        )
+    ).all()
+
+    matched_users: dict[uuid.UUID, User] = {}
+    for parent_user, student in rows:
+        stored_raw = parent_user.phone_number or student.parent_phone
+        if not stored_raw:
+            continue
+        if re.sub(r"\D", "", stored_raw) in phone_candidates:
+            matched_users[parent_user.id] = parent_user
+
+    if not matched_users:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="We could not match that phone number and admission number for this school.",
+        )
+    if len(matched_users) > 1:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Multiple accounts matched. Please contact the school office to complete activation.",
+        )
+
+    user = next(iter(matched_users.values()))
+    if not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Account is inactive. Please contact the school office.",
+        )
+    if not user.must_change_password:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This account has already been activated. Please sign in or contact the school office.",
+        )
+    if verify_password(payload.new_password, user.hashed_password):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Choose a new password that is different from your temporary password.",
+        )
+
+    user.hashed_password = get_password_hash(payload.new_password)
+    user.must_change_password = False
+    await db.commit()
+
+    return ActivationResponse(
+        message="Account activated successfully. You can now sign in.",
+        email=user.email,
         must_change_password=False,
     )

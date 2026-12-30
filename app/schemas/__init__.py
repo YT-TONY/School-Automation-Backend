@@ -1,7 +1,18 @@
 # app/schemas/__init__.py
 
-from app.schemas.school import SchoolConfigResponse
-from app.schemas.auth import TokenResponse, UserResponse
+from app.schemas.school import (
+    SchoolConfigResponse,
+    SchoolWhiteLabelUpdateRequest,
+    WhiteLabelBrandingPayload,
+    IntroSiteConfigPayload,
+    AdmissionsConfigPayload,
+)
+from app.schemas.auth import (
+    TokenResponse,
+    UserResponse,
+    ChangePasswordRequest,
+    ChangePasswordResponse,
+)
 from app.schemas.user import UserCreate, UserUpdate, UserPermissionsUpdate
 from app.schemas.student import StudentCreate, StudentResponse
 from app.schemas.result import (
@@ -67,11 +78,31 @@ from app.schemas.parent import (
     BatchPaymentInitializeRequest,
     ParentReceiptLedgerItem,
 )
+from app.schemas.onboarding_job import (
+    OnboardingJobResponse,
+    BotJobProgressUpdate,
+    BotRecipientItem,
+    BotRecipientsBatchRequest,
+    BotRefreshUrlsResponse,
+    PtaActivationLinkResponse,
+    UnactivatedExportRequest,
+    UnactivatedExportResponse,
+    WhatsAppHandoffRequest,
+    WhatsAppHandoffResponse,
+)
+
+from app.schemas.admission import AdmissionAppointmentResponse
 
 __all__ = [
     "SchoolConfigResponse",
+    "SchoolWhiteLabelUpdateRequest",
+    "WhiteLabelBrandingPayload",
+    "IntroSiteConfigPayload",
+    "AdmissionsConfigPayload",
     "TokenResponse",
     "UserResponse",
+    "ChangePasswordRequest",
+    "ChangePasswordResponse",
     "UserCreate",
     "UserUpdate",
     "UserPermissionsUpdate",
@@ -122,4 +153,15 @@ __all__ = [
     "BatchInvoiceItem",
     "BatchPaymentInitializeRequest",
     "ParentReceiptLedgerItem",
+    "OnboardingJobResponse",
+    "BotJobProgressUpdate",
+    "BotRecipientItem",
+    "BotRecipientsBatchRequest",
+    "BotRefreshUrlsResponse",
+    "PtaActivationLinkResponse",
+    "UnactivatedExportRequest",
+    "UnactivatedExportResponse",
+    "WhatsAppHandoffRequest",
+    "WhatsAppHandoffResponse",
+    "AdmissionAppointmentResponse",
 ]
